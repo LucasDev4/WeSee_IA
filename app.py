@@ -10,6 +10,7 @@ Quem calcula posição (esquerda/frente/direita), proximidade e a frase em portu
 import io
 import os
 import threading
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from PIL import Image, UnidentifiedImageError
@@ -19,15 +20,15 @@ CONF = float(os.getenv("WESEE_CONF", "0.25"))      # confiança mínima da IA (o
 IOU = float(os.getenv("WESEE_IOU", "0.5"))
 IMGSZ = int(os.getenv("WESEE_IMGSZ", "640"))
 MAX_DET = int(os.getenv("WESEE_MAX_DET", "40"))
-
-app = FastAPI(title="WeSee IA", version="1.0.0", description="Detecção de objetos para o app WeSee")
+# Carrega e aquece o modelo ao iniciar o servidor. Use WESEE_PRELOAD=0 para desligar (ex.: testes sem torch/best.pt).
+PRELOAD = os.getenv("WESEE_PRELOAD", "1").lower() not in ("0", "false", "no")
 
 _model = None
 _lock = threading.Lock()  # o predict do ultralytics não é thread-safe
 
 
 def get_model():
-    """Carrega o modelo uma única vez (lazy: facilita testar sem GPU/torch)."""
+    """Carrega o modelo uma única vez."""
     global _model
     if _model is None:
         from ultralytics import YOLO  # import tardio
@@ -40,6 +41,23 @@ def run_inference(image: Image.Image):
     model = get_model()
     with _lock:
         return model.predict(image, conf=CONF, iou=IOU, imgsz=IMGSZ, max_det=MAX_DET, verbose=False)[0]
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Carrega e aquece o modelo no boot: o servidor só aceita requisições depois disso,
+    # então o primeiro /detect não estoura o timeout do backend e o /health reflete o estado real.
+    if PRELOAD:
+        run_inference(Image.new("RGB", (IMGSZ, IMGSZ)))
+    yield
+
+
+app = FastAPI(
+    title="WeSee IA",
+    version="1.0.0",
+    description="Detecção de objetos para o app WeSee",
+    lifespan=lifespan,
+)
 
 
 @app.get("/health")
